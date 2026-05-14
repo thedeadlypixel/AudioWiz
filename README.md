@@ -1,6 +1,8 @@
-# Audio Wiz
+# Audio Wiz - Cardputer & ADV
 
-All-in-one audio toolkit for **M5Cardputer** — real-time audio visualizer, metronome, and voice recorder. Powered by the built-in microphone.
+All-in-one audio toolkit for **M5Cardputer / M5Cardputer-ADV** — real-time audio visualizer, metronome, and voice recorder. Powered by the built-in microphone.
+
+Created by **Tunç Yalçın** ([thedeadlypixel](https://github.com/thedeadlypixel))
 
 ## Features
 
