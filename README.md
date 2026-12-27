@@ -1,4 +1,4 @@
-[Audio Wiz - Cardputer & ADV](https://github.com/thedeadlypixel/AudioWiz/blob/main/assets/logo.png)
+![Audio Wiz](assets/logo.png)
 
 # Audio Wiz - Cardputer & ADV
 
