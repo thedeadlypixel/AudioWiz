@@ -21,12 +21,12 @@ Created by **Tunç Yalçın** ([thedeadlypixel](https://github.com/thedeadlypixe
 | 09 | **GRID** | Tron-style oscillating wireframe |
 | 10 | **GALAXY** | Spinning star field with differential rotation |
 
-Any key cycles forward, **S** cycles backward.
+Any key cycles forward, **Left arrow** cycles backward.
 
 ### 🎹 Metronome
 
-- BPM range: **60–320** (adjust with **W/S**)
-- Time signatures: **2/4, 3/4, 4/4, 5/4, 6/8** (cycle with **A/D**)
+- BPM range: **60–320** (adjust with **Up/Down**)
+- Time signatures: **2/4, 3/4, 4/4, 5/4, 6/8** (cycle with **Left/Right**)
 - Visual pendulum with phase-based motion
 - Downbeat (bip) highlighted in **red**, others in **green**
 - Cumulative beat indicators
@@ -44,12 +44,13 @@ Any key cycles forward, **S** cycles backward.
 | Key | Function |
 |-----|----------|
 | **ENTER** | Select / Play / Record |
-| **W / S** | Navigate / Adjust BPM |
+| **Arrows (ADV)** | Navigate / Adjust BPM / Time signature |
+| **W / S** | Alternate navigation (classic Cardputer) |
 | **R** | Record (in Recorder) |
-| **A / D** | Time signature (in Metronome) |
+| **A / D** | Alternate time signature (classic Cardputer) |
 | **DEL** | Go back / Delete |
 | **Any key** | Next visualizer mode |
-| **S** | Previous visualizer mode |
+| **Left arrow** | Previous visualizer mode |
 
 ## Building
 

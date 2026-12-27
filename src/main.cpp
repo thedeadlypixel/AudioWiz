@@ -89,9 +89,11 @@ float starTwinkle[GALAXY_STARS];
 #define SD_SPI_MOSI_PIN 14
 #define SD_SPI_CS_PIN   12
 #define MAX_RECORDINGS  10
-#define RECORD_TIME_MS  5000   // 5 seconds is the safe limit for internal SRAM
+#define RECORD_TIME_MS  5000   // 5 seconds is the safe limit for internal SRAM (no SD card)
+#define RECORD_TIME_MS_SD 10000 // 10 seconds when recording straight to the SD card
 #define RECORD_SAMPLERATE 8000 // 8kHz is more stable for internal I2S clocks
 #define RECORD_SAMPLES 256     // Reduced buffer size for faster response
+#define SD_WRITE_BUF_SAMPLES 512 // 0.064s of audio per SD write (smaller chunks for reliability)
 
 bool sdCardPresent = false;
 bool isRecording = false;
@@ -109,9 +111,28 @@ int loadedRecordingIdx = -1; // Tracks which recording is loaded in playbackData
 
 int16_t recordBuffer[RECORD_SAMPLES];
 int16_t prevWaveform[RECORD_SAMPLES];
-static int16_t* recordData = nullptr;
+static int16_t boostedBuf[RECORD_SAMPLES];
+static int16_t* recordData = nullptr;       // current recording buffer
+static int16_t* recordData1 = nullptr;       // pre-allocated buffer 1
+static int16_t* recordData2 = nullptr;       // pre-allocated buffer 2
+static int16_t* recordData3 = nullptr;       // pre-allocated buffer 3
 static size_t recordDataSize = 0;
 static size_t recordDataIndex = 0;
+static size_t recordDataSize1 = 0;
+static size_t recordDataIndex1 = 0;
+static size_t recordDataSize2 = 0;
+static size_t recordDataIndex2 = 0;
+static size_t recordDataSize3 = 0;
+static size_t recordDataIndex3 = 0;
+
+// Streaming state for SD card recording (10 seconds, written in chunks)
+static File sdRecordFile;
+static bool sdStreamActive = false;
+static String sdStreamName = "";
+static size_t sdStreamSamples = 0;
+static bool sdStreamFailed = false;
+static int16_t sdWriteBuf[SD_WRITE_BUF_SAMPLES];
+static size_t sdWriteFill = 0;
 
 // In-memory recording storage for listen-only mode
 #define MAX_MEM_RECORDINGS 3
@@ -134,6 +155,7 @@ bool showRecordingComplete = false;
 static bool wasInRecorder = false;
 static bool wasInMetronome = false;
 static bool sdLoadFailed = false;
+static int sdFailReason = 0; // 0=ok 1=state 2=open 3=size 4=malloc 5=timeout 6=mismatch
 static bool showMemFull = false;
 static unsigned long memFullTime = 0;
 static bool showAudioDeleted = false;
@@ -154,6 +176,15 @@ void drawAudioTimeline(int16_t* data, size_t size, int x, int y, int w, int h, i
 bool sdBeginWithTimeout();
 void freeRecordBuffer();
 bool ensureRecordBuffer();
+unsigned long recordLimitMs();
+bool sdStreamStart();
+bool sdStreamWrite(const int16_t* data, size_t count);
+bool sdStreamFlush();
+bool sdStreamFinish();
+void sdStreamAbort();
+bool startRecording();
+bool finishRecording();
+void cancelRecording();
 
 // Helper function for color blending (alpha blend)
 uint16_t blendColor(uint16_t color1, uint16_t color2, uint8_t alpha) {
@@ -217,7 +248,6 @@ void scanRecordings() {
     File root = SD.open("/");
     if (!root) {
         Serial.println("Failed to open root directory");
-        sdCardPresent = false;
         return;
     }
     
@@ -229,7 +259,6 @@ void scanRecordings() {
             Serial.println("SD scan timeout");
             file.close();
             root.close();
-            sdCardPresent = false;
             return;
         }
         String filename = file.name();
@@ -284,7 +313,6 @@ bool saveRecordingToSD() {
                 Serial.println("SD write timeout");
                 file.close();
                 SD.remove(filename.c_str());
-                sdCardPresent = false;
                 return false;
             }
             size_t chunk = file.write(buf, remaining);
@@ -312,19 +340,20 @@ bool saveRecordingToSD() {
         } else {
             Serial.println("Recording save failed - incomplete write");
             SD.remove(filename.c_str());
-            sdCardPresent = false;
             return false;
         }
     } else {
         Serial.println("Failed to open file for writing");
-        sdCardPresent = false;
         return false;
     }
 }
 
 void loadRecordingFromSD(int index) {
+    sdFailReason = 0;
     if (!sdCardPresent || index >= totalRecordings) {
         Serial.println("loadRecordingFromSD: invalid state (no SD or bad index)");
+        sdLoadFailed = true;
+        sdFailReason = 1;
         return;
     }
     
@@ -332,86 +361,306 @@ void loadRecordingFromSD(int index) {
     Serial.print("loadRecordingFromSD: opening ");
     Serial.println(path);
     
-    unsigned long opStart = millis();
-    File file = SD.open(path.c_str());
-    if (file) {
+    // SD card may need a moment after a fresh write; retry a few times
+    for (int attempt = 0; attempt < 5; attempt++) {
+        if (attempt > 0) delay(100);
+        unsigned long opStart = millis();
+        File file = SD.open(path.c_str());
+        if (!file) {
+            Serial.println("Failed to open file for reading");
+            sdFailReason = 2;
+            continue;
+        }
         size_t fileSize = file.size();
-        Serial.print("File size: ");
+        Serial.print("Attempt ");
+        Serial.print(attempt);
+        Serial.print(" size: ");
         Serial.println(fileSize);
         
         if (fileSize == 0 || fileSize > 1024 * 1024) {
-            Serial.println("File size out of range, skipping");
             file.close();
-            return;
+            sdFailReason = 3;
+            continue;
         }
         
         if (playbackData) free(playbackData);
+        playbackData = nullptr;
         playbackData = (int16_t*)malloc(fileSize);
-        if (playbackData) {
-            size_t bytesRead = 0;
-            uint8_t* buf = (uint8_t*)playbackData;
-            size_t remaining = fileSize;
-            while (remaining > 0) {
-                if (millis() - opStart > SD_TIMEOUT_MS) {
-                    Serial.println("SD read timeout");
-                    break;
-                }
-                size_t chunk = file.read(buf, remaining);
-                if (chunk == 0) break;
-                bytesRead += chunk;
-                buf += chunk;
-                remaining -= chunk;
+        if (!playbackData) {
+            // Free recordData if allocated (SD mode shouldn't need it)
+            if (recordData) { free(recordData); recordData = nullptr; recordDataSize = 0; }
+            playbackData = (int16_t*)malloc(fileSize);
+        }
+        if (!playbackData) {
+            file.close();
+            Serial.println("malloc failed");
+            sdFailReason = 4;
+            continue;
+        }
+        size_t bytesRead = 0;
+        uint8_t* buf = (uint8_t*)playbackData;
+        size_t remaining = fileSize;
+        while (remaining > 0) {
+            if (millis() - opStart > 3000) {
+                Serial.println("SD read timeout");
+                sdFailReason = 5;
+                break;
             }
-            
-            if (bytesRead == fileSize) {
-                playbackDataSize = fileSize / sizeof(int16_t);
-                playbackPosition = 0;
-                sdLoadFailed = false;
-                Serial.println("Recording loaded successfully");
-            } else {
-                Serial.print("Read mismatch: ");
-                Serial.print(bytesRead);
-                Serial.print(" of ");
-                Serial.println(fileSize);
-                free(playbackData);
-                playbackData = nullptr;
-                playbackDataSize = 0;
-                loadedRecordingIdx = -1;
-                sdLoadFailed = true;
-            }
+            size_t chunk = file.read(buf, remaining);
+            if (chunk == 0) break;
+            bytesRead += chunk;
+            buf += chunk;
+            remaining -= chunk;
         }
         file.close();
-    } else {
-        Serial.println("Failed to open file for reading");
-        sdCardPresent = false;
+        
+        if (bytesRead == fileSize) {
+            playbackDataSize = fileSize / sizeof(int16_t);
+            playbackPosition = 0;
+            sdLoadFailed = false;
+            sdFailReason = 0;
+            Serial.println("Recording loaded successfully");
+            return;
+        } else {
+            Serial.print("Read mismatch: ");
+            Serial.print(bytesRead);
+            Serial.print(" of ");
+            Serial.println(fileSize);
+            free(playbackData);
+            playbackData = nullptr;
+            playbackDataSize = 0;
+            sdLoadFailed = true;
+            sdFailReason = 6;
+        }
     }
+    // All attempts failed
+    playbackData = nullptr;
+    playbackDataSize = 0;
+    sdLoadFailed = true;
+    loadedRecordingIdx = -1;
+    Serial.println("loadRecordingFromSD: failed after retries");
 }
 
 void freeRecordBuffer() {
     if (recordData) {
-        free(recordData);
+        // Pre-allocated buffers are never freed
+        if (recordData != recordData1 && recordData != recordData2 && recordData != recordData3) {
+            free(recordData);
+        }
         recordData = nullptr;
         recordDataSize = 0;
         recordDataIndex = 0;
-        Serial.println("Record buffer freed");
     }
 }
 
 bool ensureRecordBuffer() {
     if (recordData && recordDataSize > 0) return true;
     size_t bufferSize = (RECORD_TIME_MS * RECORD_SAMPLERATE) / 1000;
+    // Find which pre-allocated buffers are in use
+    bool buf1Used = false, buf2Used = false, buf3Used = false;
+    for (int i = 0; i < MAX_MEM_RECORDINGS; i++) {
+        if (memRecordings[i].valid) {
+            if (memRecordings[i].data == recordData1) buf1Used = true;
+            if (memRecordings[i].data == recordData2) buf2Used = true;
+            if (memRecordings[i].data == recordData3) buf3Used = true;
+        }
+    }
+    if (recordData1 && !buf1Used) {
+        recordData = recordData1;
+        recordDataSize = recordDataSize1;
+        recordDataIndex = 0;
+        return true;
+    }
+    if (recordData2 && !buf2Used) {
+        recordData = recordData2;
+        recordDataSize = recordDataSize2;
+        recordDataIndex = 0;
+        return true;
+    }
+    if (recordData3 && !buf3Used) {
+        recordData = recordData3;
+        recordDataSize = recordDataSize3;
+        recordDataIndex = 0;
+        return true;
+    }
+    // Fallback: allocate new (may fail on heap exhaustion)
     recordData = (int16_t*)malloc(bufferSize * sizeof(int16_t));
     if (recordData) {
         recordDataSize = bufferSize;
         recordDataIndex = 0;
-        Serial.print("Record buffer re-allocated: ");
-        Serial.print(bufferSize * sizeof(int16_t));
-        Serial.println(" bytes");
         return true;
     }
-    Serial.println("Record buffer re-allocation FAILED!");
+    Serial.println("No free record buffer available!");
     recordDataSize = 0;
     return false;
+}
+
+unsigned long recordLimitMs() {
+    return sdCardPresent ? RECORD_TIME_MS_SD : RECORD_TIME_MS;
+}
+
+bool sdStreamFlush() {
+    if (sdWriteFill == 0) return true;
+    size_t bytes = sdWriteFill * sizeof(int16_t);
+    // Write in 512-byte sector chunks to avoid SD library buffer issues
+    size_t offset = 0;
+    while (offset < bytes) {
+        size_t chunk = bytes - offset;
+        if (chunk > 512) chunk = 512;
+        size_t written = sdRecordFile.write(((const uint8_t*)sdWriteBuf) + offset, chunk);
+        if (written != chunk) {
+            // Retry once with a small delay
+            delay(2);
+            written = sdRecordFile.write(((const uint8_t*)sdWriteBuf) + offset, chunk);
+            if (written != chunk) {
+                sdStreamFailed = true;
+                sdWriteFill = 0;
+                return false;
+            }
+        }
+        offset += written;
+    }
+    sdWriteFill = 0;
+    // Flush to SD card to ensure data is committed
+    sdRecordFile.flush();
+    return true;
+}
+
+bool sdStreamStart() {
+    sdStreamName = "/REC_" + String(millis()) + ".raw";
+    sdRecordFile = SD.open(sdStreamName.c_str(), FILE_WRITE);
+    if (!sdRecordFile) {
+        Serial.println("Failed to open SD file for recording");
+        return false;
+    }
+    sdStreamActive = true;
+    sdStreamFailed = false;
+    sdStreamSamples = 0;
+    sdWriteFill = 0;
+    Serial.print("Recording to SD: ");
+    Serial.println(sdStreamName);
+    return true;
+}
+
+bool sdStreamWrite(const int16_t* data, size_t count) {
+    if (!sdStreamActive) return false;
+    for (size_t i = 0; i < count; i++) {
+        sdWriteBuf[sdWriteFill++] = data[i];
+        if (sdWriteFill >= SD_WRITE_BUF_SAMPLES) {
+            if (!sdStreamFlush()) return false;
+        }
+    }
+    sdStreamSamples += count;
+    return true;
+}
+
+void sdStreamAbort() {
+    if (!sdStreamActive) return;
+    sdRecordFile.close();
+    sdStreamActive = false;
+    sdWriteFill = 0;
+    if (sdStreamName.length() > 0) {
+        SD.remove(sdStreamName.c_str());
+    }
+    sdStreamName = "";
+    sdStreamSamples = 0;
+}
+
+bool sdStreamFinish() {
+    if (!sdStreamActive) return false;
+    bool ok = !sdStreamFailed && sdStreamFlush();
+    sdRecordFile.close();
+    sdStreamActive = false;
+    sdWriteFill = 0;
+    bool hasData = sdStreamSamples > 0;
+    if (!ok || !hasData) {
+        if (hasData) Serial.println("SD write failed, removing partial file");
+        if (sdStreamName.length() > 0) {
+            SD.remove(sdStreamName.c_str());
+        }
+        sdStreamName = "";
+        sdStreamSamples = 0;
+        return false;
+    }
+    if (totalRecordings < MAX_RECORDINGS) {
+        recordingFiles[totalRecordings] = sdStreamName;
+        totalRecordings++;
+    }
+    Serial.print("Recording saved: ");
+    Serial.println(sdStreamName);
+    sdStreamName = "";
+    sdStreamSamples = 0;
+    return true;
+}
+
+bool startRecording() {
+    if (sdCardPresent) {
+        if (!sdStreamStart()) return false;
+    } else {
+        if (!ensureRecordBuffer()) return false;
+    }
+    if (sdCardPresent && playbackData) free(playbackData);
+    playbackData = nullptr;
+    playbackDataSize = 0;
+    loadedRecordingIdx = -1;
+    isRecording = true;
+    discardFirstBuffer = true;
+    recordStartTime = millis();
+    recordDataIndex = 0;
+    memset(prevWaveform, 0, sizeof(prevWaveform));
+    return true;
+}
+
+bool finishRecording() {
+    if (!isRecording) return false;
+    bool success = false;
+    if (sdCardPresent) {
+        success = sdStreamFinish();
+    } else {
+        if (recordDataIndex > 0) {
+            success = saveToMemRecording();
+        }
+        freeRecordBuffer();
+    }
+    isRecording = false;
+    if (success) {
+        showRecordingComplete = true;
+        recordingCompleteTime = millis();
+        if (sdCardPresent && totalRecordings > 0) {
+            currentRecording = totalRecordings - 1;
+            delay(500);
+            loadRecordingFromSD(currentRecording);
+            if (playbackData && playbackDataSize > 0) {
+                loadedRecordingIdx = currentRecording;
+            } else {
+                loadedRecordingIdx = -1;
+            }
+        } else if (!sdCardPresent && totalMemRecordings > 0) {
+            currentMemRecording = totalMemRecordings - 1;
+            loadFromMemRecording(currentMemRecording);
+            loadedRecordingIdx = currentMemRecording;
+        }
+    }
+    return success;
+}
+
+void cancelRecording() {
+    isRecording = false;
+    if (sdCardPresent) {
+        sdStreamAbort();
+    } else {
+        recordDataIndex = 0;
+    }
+    M5Cardputer.Mic.end();
+    configureMic();
+}
+
+int countValidMemRecordings() {
+    int c = 0;
+    for (int i = 0; i < MAX_MEM_RECORDINGS; i++) {
+        if (memRecordings[i].valid) c++;
+    }
+    return c;
 }
 
 void initMemRecordings() {
@@ -437,11 +686,20 @@ bool saveToMemRecording() {
         }
     }
     
-    // If no empty slot, overwrite oldest
+    // If no empty slot, overwrite oldest (lowest index valid slot)
     if (slot == -1) {
-        slot = 0; // Always overwrite slot 0 when full
+        slot = 0;
+        for (int i = 0; i < MAX_MEM_RECORDINGS; i++) {
+            if (memRecordings[i].valid) { slot = i; break; }
+        }
         if (memRecordings[slot].data) {
-            free(memRecordings[slot].data);
+            // Pre-allocated buffers are never freed; only free malloc'd fallbacks
+            if (memRecordings[slot].data != recordData1 &&
+                memRecordings[slot].data != recordData2 &&
+                memRecordings[slot].data != recordData3 &&
+                memRecordings[slot].data != recordData) {
+                free(memRecordings[slot].data);
+            }
             memRecordings[slot].data = nullptr;
         }
     }
@@ -455,8 +713,12 @@ bool saveToMemRecording() {
     recordDataSize = 0;
     recordDataIndex = 0;
     
-    if (slot >= totalMemRecordings) {
-        totalMemRecordings = slot + 1;
+    // Update total count (highest valid index + 1, for navigation)
+    totalMemRecordings = 0;
+    for (int i = 0; i < MAX_MEM_RECORDINGS; i++) {
+        if (memRecordings[i].valid) {
+            totalMemRecordings = i + 1;
+        }
     }
     
     Serial.print("Saved memory recording: ");
@@ -477,14 +739,20 @@ void deleteMemRecording(int index) {
     if (index >= totalMemRecordings || !memRecordings[index].valid) return;
     
     if (memRecordings[index].data) {
-        free(memRecordings[index].data);
+        // Pre-allocated buffers are never freed; only free malloc'd fallbacks
+        if (memRecordings[index].data != recordData1 &&
+            memRecordings[index].data != recordData2 &&
+            memRecordings[index].data != recordData3 &&
+            memRecordings[index].data != recordData) {
+            free(memRecordings[index].data);
+        }
         memRecordings[index].data = nullptr;
     }
     memRecordings[index].size = 0;
     memRecordings[index].valid = false;
     strcpy(memRecordings[index].name, "");
     
-    // Update total count
+    // Update total count (highest valid index + 1, for navigation)
     totalMemRecordings = 0;
     for (int i = 0; i < MAX_MEM_RECORDINGS; i++) {
         if (memRecordings[i].valid) {
@@ -511,8 +779,10 @@ void drawAudioTimeline(int16_t* audioData, size_t dataSize, int x, int y, int wi
     // Draw waveform
     for (int px = 2; px < width - 2; px++) {
         int startSample = (int)((px - 2) * samplesPerPixel);
+        if (startSample >= (int)dataSize) break;
         int endSample = (int)((px - 1) * samplesPerPixel);
-        if (endSample >= dataSize) endSample = dataSize - 1;
+        if (endSample >= (int)dataSize) endSample = dataSize - 1;
+        if (endSample < startSample) endSample = startSample;
         
         // Find min/max in this pixel range
         int16_t minVal = audioData[startSample];
@@ -598,7 +868,7 @@ void drawEnhancedRecorderInterface() {
         int seconds = elapsed / 1000;
         int tenths = (elapsed % 1000) / 100;
         char timerStr[15];
-        sprintf(timerStr, "%d.%d / %d.0s", seconds, tenths, RECORD_TIME_MS / 1000);
+        sprintf(timerStr, "%d.%d / %d.0s", seconds, tenths, (int)(recordLimitMs() / 1000));
         sprite.setTextSize(1.5);
         sprite.setTextColor(TFT_WHITE, TFT_BLACK);
         sprite.drawString(timerStr, cx, 75);
@@ -610,7 +880,7 @@ void drawEnhancedRecorderInterface() {
         int progressY = 95;
         
         sprite.drawRect(progressX, progressY, progressWidth, progressHeight, TFT_WHITE);
-        int filledWidth = (int)((float)elapsed / RECORD_TIME_MS * progressWidth);
+        int filledWidth = (int)((float)elapsed / recordLimitMs() * progressWidth);
         if (filledWidth > progressWidth) filledWidth = progressWidth;
         if (filledWidth > 0) {
             sprite.fillRect(progressX, progressY, filledWidth, progressHeight, TFT_RED);
@@ -677,7 +947,11 @@ void drawEnhancedRecorderInterface() {
             } else if (sdLoadFailed) {
                 sprite.setTextSize(1);
                 sprite.setTextColor(TFT_RED, TFT_BLACK);
-                sprite.drawString("SD READ ERROR", cx, timelineY + timelineHeight / 2);
+                char errStr[24];
+                sprintf(errStr, "SD ERR %d", sdFailReason);
+                sprite.drawString(errStr, cx, timelineY + timelineHeight / 2 - 8);
+                sprite.setTextColor(TFT_DARKGREY, TFT_BLACK);
+                sprite.drawString("ENTER retry / DEL del", cx, timelineY + timelineHeight / 2 + 8);
             } else if (currentIndex != loadedRecordingIdx || !playbackData) {
                 sprite.setTextSize(1);
                 sprite.setTextColor(TFT_DARKGREY, TFT_BLACK);
@@ -694,14 +968,8 @@ void drawEnhancedRecorderInterface() {
             sprite.setTextDatum(m5gfx::textdatum_t::middle_left);
             int navX = cx - 82;
             sprite.setTextColor(TFT_GREEN, TFT_BLACK);
-            sprite.drawString("^", navX, 100); navX += 9;
+            sprite.drawString("UP/DN", navX, 100); navX += 34;
             sprite.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
-            sprite.drawString("W", navX, 100); navX += 10;
-            sprite.drawString("/", navX, 100); navX += 10;
-            sprite.setTextColor(TFT_GREEN, TFT_BLACK);
-            sprite.drawString("v", navX, 100); navX += 9;
-            sprite.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
-            sprite.drawString("S", navX, 100); navX += 12;
             sprite.drawString("- " + String(timeStr), navX, 100);
             sprite.setTextDatum(m5gfx::textdatum_t::middle_center);
             
@@ -714,7 +982,7 @@ void drawEnhancedRecorderInterface() {
                 uint16_t blinkColor = (millis() / 500) & 1 ? TFT_WHITE : 0x2104;
                 sprite.setTextColor(blinkColor, TFT_BLACK);
                 sprite.drawString("PRESS ENTER TO RECORD", cx, 80);
-            } else if (totalMemRecordings >= MAX_MEM_RECORDINGS) {
+            } else if (countValidMemRecordings() >= MAX_MEM_RECORDINGS) {
                 sprite.setTextSize(1.5);
                 sprite.setTextColor(TFT_RED, TFT_BLACK);
                 sprite.drawString("MEMORY FULL", cx, 65);
@@ -759,7 +1027,7 @@ void drawEnhancedRecorderInterface() {
     } else if ((sdCardPresent && totalRecordings > 0) || (!sdCardPresent && totalMemRecordings > 0)) {
         sprite.setTextColor(TFT_GREEN, TFT_BLACK);
         sprite.drawString("PLAY:ENTER | REC:R | EXIT:DEL", cx, dh - 8);
-    } else if (!sdCardPresent && totalMemRecordings >= MAX_MEM_RECORDINGS) {
+    } else if (!sdCardPresent && countValidMemRecordings() >= MAX_MEM_RECORDINGS) {
         sprite.setTextColor(TFT_RED, TFT_BLACK);
         sprite.drawString("MEM FULL | DEL:EXIT", cx, dh - 8);
     } else {
@@ -790,22 +1058,32 @@ void drawAboutScreen() {
     sprite.setTextSize(2);
     sprite.setTextDatum(m5gfx::textdatum_t::middle_center);
     sprite.setTextColor(TFT_RED, TFT_BLACK);
-    sprite.drawString("ABOUT", cx, 15);
+    sprite.drawString("CREDITS", cx, 15);
     sprite.drawLine(10, 28, dw - 10, 28, TFT_DARKGREY);
 
-    // Stylized Logo - DEADLY PIXEL in one line
+    // Stylized Logo - DEAD (white) RED (red) PIXEL (white)
     int logoY = 55;
-    
-    sprite.setTextColor(TFT_RED, TFT_BLACK);
     sprite.setTextSize(2.7);
-    sprite.setTextDatum(m5gfx::textdatum_t::middle_center);
-    sprite.drawString("DEADLY PIXEL", cx, logoY);
+    sprite.setTextDatum(m5gfx::textdatum_t::middle_left);
+    int spaceW = sprite.textWidth(" ");
+    int wDead = sprite.textWidth("DEAD");
+    int wRed = sprite.textWidth("RED");
+    int wPixel = sprite.textWidth("PIXEL");
+    int totalW = wDead + spaceW + wRed + spaceW + wPixel;
+    int startX = cx - totalW / 2;
+    sprite.setTextColor(TFT_WHITE, TFT_BLACK);
+    sprite.drawString("DEAD", startX, logoY);
+    sprite.setTextColor(TFT_RED, TFT_BLACK);
+    sprite.drawString("RED", startX + wDead + spaceW, logoY);
+    sprite.setTextColor(TFT_WHITE, TFT_BLACK);
+    sprite.drawString("PIXEL", startX + wDead + spaceW + wRed + spaceW, logoY);
     
     // Credits
     sprite.setTextColor(TFT_ORANGE, TFT_BLACK);
     sprite.setTextSize(1.4);
-    sprite.drawString("Audio Wiz by Deadly Pixel", cx, 85);
-    sprite.drawString("github.com/thedeadlypixel", cx, 105);
+    sprite.setTextDatum(m5gfx::textdatum_t::middle_center);
+    sprite.drawString("AudioWiz by", cx, 80);
+    sprite.drawString("Dead Red Pixel Studio", cx, 98);
 
     // Back instruction
     sprite.setTextSize(1);
@@ -880,7 +1158,7 @@ void drawMenu() {
     
     sprite.setTextSize(1);
     sprite.setTextColor(TFT_GREEN, TFT_BLACK);
-    sprite.drawString("W/S:NAVIGATE | ENTER:SELECT", cx, dh - 10);
+    sprite.drawString("UP/DN:NAVIGATE | ENTER:SELECT", cx, dh - 10);
     
     M5Cardputer.Display.startWrite();
     sprite.pushSprite(0, 0);
@@ -1651,30 +1929,32 @@ void setup() {
     if (sdCardPresent) {
         Serial.println("SD card detected, scanning for existing recordings...");
         scanRecordings();
-    } else {
-        Serial.println("No SD card detected - listen-only mode");
-    }
-    
-    // Allocate buffer for 5 seconds at 16kHz
-    size_t bufferSize = (RECORD_TIME_MS * RECORD_SAMPLERATE) / 1000;
-    Serial.print("Allocating recording buffer for ");
-    Serial.print(bufferSize);
-    Serial.println(" samples...");
-    Serial.print("Memory needed: ");
-    Serial.print(bufferSize * sizeof(int16_t));
-    Serial.println(" bytes");
-    
-    recordData = (int16_t*)malloc(bufferSize * sizeof(int16_t));
-    if (recordData) {
-        recordDataSize = bufferSize;
-        recordDataIndex = 0;
-        Serial.println("Recorder buffer allocated successfully");
-        Serial.print("Free heap after allocation: ");
-        Serial.println(ESP.getFreeHeap());
-    } else {
+        // In SD mode, no RAM record buffer needed (stream to SD)
+        recordData = nullptr;
         recordDataSize = 0;
         recordDataIndex = 0;
-        Serial.println("Recorder buffer allocation failed!");
+    }     else {
+        Serial.println("No SD card detected - listen-only mode");
+        // Pre-allocate 3 buffers for 5 seconds each (RAM mode only)
+        size_t bufferSize = (RECORD_TIME_MS * RECORD_SAMPLERATE) / 1000;
+        recordData1 = (int16_t*)malloc(bufferSize * sizeof(int16_t));
+        recordData2 = (int16_t*)malloc(bufferSize * sizeof(int16_t));
+        recordData3 = (int16_t*)malloc(bufferSize * sizeof(int16_t));
+        if (recordData1 && recordData2 && recordData3) {
+            recordDataSize1 = bufferSize;
+            recordDataSize2 = bufferSize;
+            recordDataSize3 = bufferSize;
+            recordDataIndex1 = 0;
+            recordDataIndex2 = 0;
+            recordDataIndex3 = 0;
+            Serial.println("3 Recorder buffers allocated successfully");
+        } else {
+            if (!recordData) Serial.println("Buffer 1 alloc failed!");
+            if (!recordData2) Serial.println("Buffer 2 alloc failed!");
+            if (!recordData3) Serial.println("Buffer 3 alloc failed!");
+            recordDataSize = recordDataSize2 = recordDataSize3 = 0;
+            Serial.println("Recorder buffer allocation failed!");
+        }
     }
     memset(prevWaveform, 0, sizeof(prevWaveform));
     
@@ -1724,6 +2004,25 @@ void setup() {
 
 int keyToggleDelay = 0;
 bool justEntered = false;
+
+// Cardputer ADV arrow keys arrive at the ; , . / positions.
+struct NavKeys {
+    bool up = false;
+    bool down = false;
+    bool left = false;
+    bool right = false;
+};
+
+NavKeys readNavKeys() {
+    NavKeys nav;
+    for (auto c : M5Cardputer.Keyboard.keysState().word) {
+        if (c == ';') nav.up = true;
+        else if (c == ',') nav.left = true;
+        else if (c == '.') nav.down = true;
+        else if (c == '/') nav.right = true;
+    }
+    return nav;
+}
 bool justEnteredMenu = false;
 
 void loop() {
@@ -1754,7 +2053,8 @@ void loop() {
             } else if (keyToggleDelay == 0) {
                 auto keys = M5Cardputer.Keyboard.keysState();
                 bool enterPressed = keys.enter;
-                bool wPressed = false, sPressed = false;
+                NavKeys nav = readNavKeys();
+                bool wPressed = nav.up, sPressed = nav.down;
                 for (auto c : keys.word) {
                     if (c == 'w' || c == 'W') wPressed = true;
                     if (c == 's' || c == 'S') sPressed = true;
@@ -1817,7 +2117,8 @@ void loop() {
                     menuSelection = 0;
                     keyToggleDelay = 15;
                 } else if (M5Cardputer.Keyboard.isPressed()) {
-                    bool sPrev = false;
+                    NavKeys nav = readNavKeys();
+                    bool sPrev = nav.left;
                     for (auto c : keys.word) {
                         if (c == 's' || c == 'S') { sPrev = true; break; }
                     }
@@ -1882,7 +2183,9 @@ void loop() {
                     M5Cardputer.Speaker.begin();
                 }
                 auto keys = M5Cardputer.Keyboard.keysState();
-                bool wPressed = false, sPressed = false, aPressed = false, dPressed = false, enterPressed = keys.enter;
+                NavKeys nav = readNavKeys();
+                bool wPressed = nav.up, sPressed = nav.down, aPressed = nav.left, dPressed = nav.right;
+                bool enterPressed = keys.enter;
                 for (auto c : keys.word) {
                     if (c == 'w' || c == 'W') wPressed = true;
                     if (c == 's' || c == 'S') sPressed = true;
@@ -1991,7 +2294,7 @@ void loop() {
                     for (int i = 0; i < timeSig; i++) {
                         int bx = startX + i * 16;
                         if (i < lit) {
-                            uint16_t c = (lit == 1) ? TFT_RED : TFT_GREEN;
+                            uint16_t c = (i == 0) ? TFT_RED : TFT_GREEN;
                             sprite.fillCircle(bx, beatY, 4, c);
                         } else {
                             sprite.drawCircle(bx, beatY, 4, TFT_DARKGREY);
@@ -2018,9 +2321,9 @@ void loop() {
                 sprite.setTextSize(1);
                 sprite.setTextColor(TFT_GREEN, TFT_BLACK);
                 if (metronomeRunning) {
-                    sprite.drawString("WS:BPM | ENT:STOP | DEL:EXIT", cx, dh - 8);
+                    sprite.drawString("UP/DN:BPM | ENT:STOP | DEL:EXIT", cx, dh - 8);
                 } else {
-                    sprite.drawString("WS:BPM | AD:TIME | ENT:START | DEL:EXIT", cx, dh - 8);
+                    sprite.drawString("UP/DN:BPM | LT/RT:TIME | ENT:GO | DEL:EXIT", cx, dh - 8);
                 }
                 
                 M5Cardputer.Display.startWrite();
@@ -2059,7 +2362,11 @@ void loop() {
                     }
                     if (totalRecordings > 0) {
                         loadRecordingFromSD(currentRecording);
-                        loadedRecordingIdx = currentRecording;
+                        if (playbackData && playbackDataSize > 0) {
+                            loadedRecordingIdx = currentRecording;
+                        } else {
+                            loadedRecordingIdx = -1;
+                        }
                     }
                 } else if (totalMemRecordings > 0) {
                     if (currentMemRecording >= totalMemRecordings) {
@@ -2071,7 +2378,7 @@ void loop() {
             }
             
             // Handle recording
-            if (isRecording && recordData && recordDataSize > 0) {
+            if (isRecording && (sdCardPresent ? sdStreamActive : (recordData && recordDataSize > 0))) {
                 if (M5Cardputer.Mic.record(recordBuffer, RECORD_SAMPLES, RECORD_SAMPLERATE)) {
                     if (discardFirstBuffer) {
                         discardFirstBuffer = false;
@@ -2079,79 +2386,43 @@ void loop() {
                         return; 
                     }
                     
-                    // Store recording data with buffer overflow protection
-                    int samplesToStore = RECORD_SAMPLES;
-                    if (recordDataIndex + samplesToStore > recordDataSize) {
-                        samplesToStore = recordDataSize - recordDataIndex;
-                    }
-                    for (int i = 0; i < samplesToStore; i++) {
-                        // Software gain: boost volume by 8x and constrain
+                    // Software gain: boost volume by 8x and constrain
+                    for (int i = 0; i < RECORD_SAMPLES; i++) {
                         int32_t boosted = recordBuffer[i] * 8;
                         if (boosted > 32767) boosted = 32767;
                         if (boosted < -32768) boosted = -32768;
-                        recordData[recordDataIndex++] = (int16_t)boosted;
+                        boostedBuf[i] = (int16_t)boosted;
                     }
                     
-                    // If buffer is full, stop recording
-                    if (recordDataIndex >= recordDataSize) {
-                        Serial.print("Buffer full, stopping recording (");
-                        Serial.print(recordDataIndex);
-                        Serial.println(" samples)");
-                        isRecording = false;
+                    if (sdCardPresent) {
+                        // Stream to SD card in chunks: 10 seconds, RAM use stays constant
+                        if (!sdStreamWrite(boostedBuf, RECORD_SAMPLES)) {
+                            Serial.println("SD write failed, cancelling recording");
+                            cancelRecording();
+                        }
+                    } else {
+                        // Store in RAM (no SD card): 5 seconds max
+                        int samplesToStore = RECORD_SAMPLES;
+                        if (recordDataIndex + samplesToStore > recordDataSize) {
+                            samplesToStore = recordDataSize - recordDataIndex;
+                        }
+                        for (int i = 0; i < samplesToStore; i++) {
+                            recordData[recordDataIndex++] = boostedBuf[i];
+                        }
                         
-                        if (recordDataIndex > 0) {
-                            bool success = false;
-                            if (sdCardPresent) {
-                                success = saveRecordingToSD();
-                            } else {
-                                success = saveToMemRecording();
-                            }
-                            freeRecordBuffer();
-                            
-                            if (success) {
-                                showRecordingComplete = true;
-                                recordingCompleteTime = millis();
-                                if (sdCardPresent && totalRecordings > 0) {
-                                    currentRecording = totalRecordings - 1;
-                                    loadRecordingFromSD(currentRecording);
-                                    loadedRecordingIdx = currentRecording;
-                                } else if (!sdCardPresent && totalMemRecordings > 0) {
-                                    currentMemRecording = totalMemRecordings - 1;
-                                    loadFromMemRecording(currentMemRecording);
-                                    loadedRecordingIdx = currentMemRecording;
-                                }
-                            }
+                        // If buffer is full, stop recording
+                        if (recordDataIndex >= recordDataSize) {
+                            Serial.print("Buffer full, stopping recording (");
+                            Serial.print(recordDataIndex);
+                            Serial.println(" samples)");
+                            finishRecording();
                         }
                     }
                 }
                 
-                if (isRecording && millis() - recordStartTime >= RECORD_TIME_MS) {
+                if (isRecording && millis() - recordStartTime >= recordLimitMs()) {
                     Serial.println("Time limit reached, stopping recording");
-                    isRecording = false;
-                    
-                    if (recordDataIndex > 0) {
-                        bool success = false;
-                        if (sdCardPresent) {
-                            success = saveRecordingToSD();
-                        } else {
-                            success = saveToMemRecording();
-                        }
-                        freeRecordBuffer();
-                        
-                        if (success) {
-                            showRecordingComplete = true;
-                            recordingCompleteTime = millis();
-                            if (sdCardPresent && totalRecordings > 0) {
-                                currentRecording = totalRecordings - 1;
-                                loadRecordingFromSD(currentRecording);
-                                loadedRecordingIdx = currentRecording;
-                            } else if (!sdCardPresent && totalMemRecordings > 0) {
-                                currentMemRecording = totalMemRecordings - 1;
-                                loadFromMemRecording(currentMemRecording);
-                                loadedRecordingIdx = currentMemRecording;
-                            }
-                        }
-                    }
+                    finishRecording();
                 }
             }
             
@@ -2187,7 +2458,8 @@ void loop() {
             if (keyToggleDelay == 0) {
                 auto keys = M5Cardputer.Keyboard.keysState();
                 bool enterPressed = keys.enter;
-                bool wPressed = false, sPressed = false, rPressed = false;
+                NavKeys nav = readNavKeys();
+                bool wPressed = nav.up, sPressed = nav.down, rPressed = false;
                 bool bkspPressed = false;
                 for (auto c : keys.word) {
                     if (c == 'w' || c == 'W') wPressed = true;
@@ -2199,13 +2471,10 @@ void loop() {
                 if (keys.del || bkspPressed) {
                     // Handle delete/backspace functionality
                     if (isRecording) {
-                        isRecording = false;
-                        M5Cardputer.Mic.end();
-                        configureMic();
-                        recordDataIndex = 0;
+                        cancelRecording();
                         Serial.println("Recording cancelled");
                         keyToggleDelay = 15;
-                    } else if (isPlaying) {
+                    } else if (isPlaying || sdLoadFailed) {
                         isPlaying = false;
                         M5Cardputer.Speaker.end();
                         configureMic();
@@ -2233,14 +2502,19 @@ void loop() {
                                     if (currentRecording >= totalRecordings) {
                                         currentRecording = totalRecordings - 1;
                                     }
-                                    loadRecordingFromSD(currentRecording);
-                                    loadedRecordingIdx = currentRecording;
+                                    if (totalRecordings > 0) {
+                                        loadRecordingFromSD(currentRecording);
+                                        if (playbackData && playbackDataSize > 0) {
+                                            loadedRecordingIdx = currentRecording;
+                                        } else {
+                                            loadedRecordingIdx = -1;
+                                        }
+                                    }
                                 }
                                 showAudioDeleted = true;
                                 audioDeletedTime = millis();
                             } else {
-                                Serial.println("SD delete failed - disabling SD");
-                                sdCardPresent = false;
+                                Serial.println("SD delete failed");
                             }
                         } else if (!sdCardPresent && totalMemRecordings > 0) {
                             playbackData = nullptr;
@@ -2267,30 +2541,7 @@ void loop() {
                     }
                 } else if (enterPressed) {
                     if (isRecording) {
-                        isRecording = false;
-                        if (recordDataIndex > 0) {
-                            bool success = false;
-                            if (sdCardPresent) {
-                                success = saveRecordingToSD();
-                            } else {
-                                success = saveToMemRecording();
-                            }
-                            freeRecordBuffer();
-                            
-                            if (success) {
-                                showRecordingComplete = true;
-                                recordingCompleteTime = millis();
-                                if (sdCardPresent && totalRecordings > 0) {
-                                    currentRecording = totalRecordings - 1;
-                                    loadRecordingFromSD(currentRecording);
-                                    loadedRecordingIdx = currentRecording;
-                                } else if (!sdCardPresent && totalMemRecordings > 0) {
-                                    currentMemRecording = totalMemRecordings - 1;
-                                    loadFromMemRecording(currentMemRecording);
-                                    loadedRecordingIdx = currentMemRecording;
-                                }
-                            }
-                        }
+                        finishRecording();
                         keyToggleDelay = 15;
                     } else if (isPlaying) {
                         isPlaying = false;
@@ -2299,8 +2550,8 @@ void loop() {
                         keyToggleDelay = 15;
                     } else if (sdCardPresent && totalRecordings > 0) {
                         loadRecordingFromSD(currentRecording);
-                        loadedRecordingIdx = currentRecording;
                         if (playbackData && playbackDataSize > 0) {
+                            loadedRecordingIdx = currentRecording;
                             isPlaying = true;
                             playbackPosition = 0;
                             M5Cardputer.Mic.end();
@@ -2318,36 +2569,18 @@ void loop() {
                             keyToggleDelay = 15;
                         }
                     } else if (!isRecording && !isPlaying && M5Cardputer.Mic.isEnabled()) {
-                        if (ensureRecordBuffer()) {
-                            if (sdCardPresent && playbackData) free(playbackData);
-                            playbackData = nullptr;
-                            playbackDataSize = 0;
-                            loadedRecordingIdx = -1;
-                            isRecording = true;
-                            discardFirstBuffer = true;
-                            recordStartTime = millis();
-                            recordDataIndex = 0;
-                            memset(prevWaveform, 0, sizeof(prevWaveform));
+                        if (startRecording()) {
                             keyToggleDelay = 15;
-                        } else if (!sdCardPresent && totalMemRecordings >= MAX_MEM_RECORDINGS) {
+                        } else if (!sdCardPresent && countValidMemRecordings() >= MAX_MEM_RECORDINGS) {
                             showMemFull = true;
                             memFullTime = millis();
                         }
                     }
                 } else if (!isRecording && !isPlaying) {
                     if (rPressed && M5Cardputer.Mic.isEnabled()) {
-                        if (ensureRecordBuffer()) {
-                            if (sdCardPresent && playbackData) free(playbackData);
-                            playbackData = nullptr;
-                            playbackDataSize = 0;
-                            loadedRecordingIdx = -1;
-                            isRecording = true;
-                            discardFirstBuffer = true;
-                            recordStartTime = millis();
-                            recordDataIndex = 0;
-                            memset(prevWaveform, 0, sizeof(prevWaveform));
+                        if (startRecording()) {
                             keyToggleDelay = 15;
-                        } else if (!sdCardPresent && totalMemRecordings >= MAX_MEM_RECORDINGS) {
+                        } else if (!sdCardPresent && countValidMemRecordings() >= MAX_MEM_RECORDINGS) {
                             showMemFull = true;
                             memFullTime = millis();
                         }
@@ -2358,7 +2591,11 @@ void loop() {
                             sdLoadFailed = false;
                             if (currentRecording != loadedRecordingIdx) {
                                 loadRecordingFromSD(currentRecording);
-                                loadedRecordingIdx = currentRecording;
+                                if (playbackData && playbackDataSize > 0) {
+                                    loadedRecordingIdx = currentRecording;
+                                } else {
+                                    loadedRecordingIdx = -1;
+                                }
                             }
                             keyToggleDelay = 10;
                         } else if (sPressed) {
@@ -2367,7 +2604,11 @@ void loop() {
                             sdLoadFailed = false;
                             if (currentRecording != loadedRecordingIdx) {
                                 loadRecordingFromSD(currentRecording);
-                                loadedRecordingIdx = currentRecording;
+                                if (playbackData && playbackDataSize > 0) {
+                                    loadedRecordingIdx = currentRecording;
+                                } else {
+                                    loadedRecordingIdx = -1;
+                                }
                             }
                             keyToggleDelay = 10;
                         }
